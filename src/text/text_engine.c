@@ -4,8 +4,8 @@
 #include <stddef.h>
 
 #include "actor/actor_internal.h"
-#include "core/cpu_internal.h"
 #include "core/child_call.h"
+#include "core/cpu_internal.h"
 #include "core/cpu_ops.h"
 #include "core/joypad.h"
 #include "core/wram_view.h"
@@ -13,12 +13,13 @@
 #include "field/field_internal.h"
 #include "lufia2/system.h"
 #include "lufia2/text.h"
+#include "lufia2/text_print_steps.h"
 #include "system/dp_scratch.h"
 #include "system/gold_internal.h"
 #include "system/system_internal.h"
 #include "system/wram.h"
-#include "text/text_internal.h"
 #include "text/text_child_service.h"
+#include "text/text_internal.h"
 
 /* Text engine state beyond text_internal.h. */
 enum {
@@ -118,15 +119,8 @@ static void TextDrawGlyph(
     UnpackStatus(cpu, Pull8(memory, cpu));
 }
 
-/* $80:BD38: draw the glyph and queue its 32-byte VRAM upload. */
-static void TextGlyphUpload(
-    const Lufia2Memory *memory,
-    Lufia2CpuState *cpu,
-    uint16_t return_address) {
-    SimulateJsrFrame(memory, cpu, return_address);
-    SimulateJslFrame(memory, cpu, 0x80u, 0xbd3bu);
-    TextDrawGlyph(memory, cpu);                                /* BD38 */
-    SimulateRtlFrame(memory, cpu);
+/* $80:BD3C: DMA channel 0 copies the glyph tiles to VRAM. */
+static void TextSetupGlyphDma(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
     StoreAImmediate8(memory, cpu, 0x01u, SNES_DMAP(0));
     SetAccumulatorWidth(cpu, 0);
     LoadA16(cpu, Read16AbsoluteIndexed(memory, cpu, TEXT_GLYPH_UPLOAD, 0));
@@ -143,6 +137,16 @@ static void TextGlyphUpload(
     StoreAImmediate8(memory, cpu, 0x18u, SNES_BBAD(0));
     LoadA8(cpu, 0x41u);
     StoreADirect8(memory, cpu, 0x75u);
+}
+
+/* $80:BD38: draw the glyph and queue its 32-byte VRAM upload. */
+static void TextGlyphUpload(const Lufia2Memory *memory, Lufia2CpuState *cpu,
+                            uint16_t return_address) {
+    SimulateJsrFrame(memory, cpu, return_address);
+    SimulateJslFrame(memory, cpu, 0x80u, 0xbd3bu);
+    TextDrawGlyph(memory, cpu); /* BD38 */
+    SimulateRtlFrame(memory, cpu);
+    TextSetupGlyphDma(memory, cpu);
     SimulateRtsFrame(memory, cpu);
 }
 
@@ -2273,55 +2277,104 @@ static void TextStepEnterScript(const Lufia2Memory *memory, Lufia2CpuState *cpu)
     }
 }
 
-/* Queue the window row upload after a printed glyph. */
-static void TextStepQueueRow(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+/* True when the window row upload after a printed glyph is still pending. */
+static bool TextQueueRowPending(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
     LoadAAbsolute8(memory, cpu, WRAM_WINDOW_MODE, 0); /* BCE4 */
     BitImmediate8(cpu, 0x02u);
-    if (cpu->zero) {
-        LoadA8(cpu, 0x10u);
-        TestBitsAbsolute8(memory, cpu, TEXT_WINDOW_STATE, 0);
-        if (!cpu->zero) {
-            SimulateJsrFrame(memory, cpu, 0xbcf4u); /* BCF2 */
-            Lufia2TextQueueWindowRow(memory, cpu);
-            SimulateRtsFrame(memory, cpu);
-        }
+    if (!cpu->zero)
+        return false;
+    LoadA8(cpu, 0x10u);
+    TestBitsAbsolute8(memory, cpu, TEXT_WINDOW_STATE, 0);
+    return !cpu->zero;
+}
+
+static void TextStepQueueRow(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    if (TextQueueRowPending(memory, cpu)) {
+        SimulateJsrFrame(memory, cpu, 0xbcf4u); /* BCF2 */
+        Lufia2TextQueueWindowRow(memory, cpu);
+        SimulateRtsFrame(memory, cpu);
     }
+}
+
+/* True when the glyph sits inline and Y only steps past it. */
+static bool TextGlyphInline(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    LoadAAbsolute8(memory, cpu, WRAM_TEXT_STATE, 0); /* BCF5 */
+    And8(cpu, 0x10u);
+    if (cpu->zero)
+        return false;
+    IncrementY16(cpu);
+    return true;
+}
+
+static void TextStoreScriptPointer(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    Write16Absolute(memory, cpu, TEXT_SCRIPT_POINTER, cpu->y); /* BD02 */
 }
 
 /* Advance past the glyph and upload its tiles. */
 static void TextStepAdvance(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
-    LoadAAbsolute8(memory, cpu, WRAM_TEXT_STATE, 0); /* BCF5 */
-    And8(cpu, 0x10u);
-    if (!cpu->zero)
-        IncrementY16(cpu);
-    else
+    if (!TextGlyphInline(memory, cpu))
         Lufia2TextNextByte(memory, cpu, 0xbd01u);
-    Write16Absolute(memory, cpu, TEXT_SCRIPT_POINTER, cpu->y); /* BD02 */
+    TextStoreScriptPointer(memory, cpu);
     TextGlyphUpload(memory, cpu, 0xbd07u);
 }
 
-/* Start the print delay; typing sound every other glyph. */
-static void TextStepTypingSound(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+/* Start the print delay; true when this glyph plays the typing sound. */
+static bool TextTypingSoundDue(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
     LoadAAbsolute8(memory, cpu, WRAM_WINDOW_MODE, 0); /* BD08 */
     BitImmediate8(cpu, 0x02u);
-    if (cpu->zero) {
-        LoadAAbsolute8(memory, cpu, TEXT_PRINT_DELAY, 0);
-        Write8(memory, TEXT_PRINT_COUNTDOWN, A8(cpu));
-        LoadAAbsolute8(memory, cpu, TEXT_WINDOW_TILE_BASE, 0);
-        Compare8(cpu, A8(cpu), 0x10u);
-        if (!cpu->zero) {
-            LoadAAbsolute8(memory, cpu, TEXT_TYPING_SOUND, 0);
-            if (!cpu->zero) {
-                LoadA8(cpu, (uint8_t)(Read8(memory, TEXT_TYPING_SOUND_PHASE) ^ 0x01u));
-                Write8(memory, TEXT_TYPING_SOUND_PHASE, A8(cpu));
-                if (!cpu->zero) {
-                    LoadAAbsolute8(memory, cpu, TEXT_TYPING_SOUND, 0);
-                    SimulateJslFrame(memory, cpu, 0x80u, 0xbd34u);
-                    Lufia2QueueDeferredSound(memory, cpu);     /* $84:8766 */
-                    SimulateRtlFrame(memory, cpu);
-                }
-            }
-        }
+    if (!cpu->zero)
+        return false;
+    LoadAAbsolute8(memory, cpu, TEXT_PRINT_DELAY, 0);
+    Write8(memory, TEXT_PRINT_COUNTDOWN, A8(cpu));
+    LoadAAbsolute8(memory, cpu, TEXT_WINDOW_TILE_BASE, 0);
+    Compare8(cpu, A8(cpu), 0x10u);
+    if (cpu->zero)
+        return false;
+    LoadAAbsolute8(memory, cpu, TEXT_TYPING_SOUND, 0);
+    if (cpu->zero)
+        return false;
+    LoadA8(cpu, (uint8_t)(Read8(memory, TEXT_TYPING_SOUND_PHASE) ^ 0x01u));
+    Write8(memory, TEXT_TYPING_SOUND_PHASE, A8(cpu));
+    if (cpu->zero)
+        return false;
+    LoadAAbsolute8(memory, cpu, TEXT_TYPING_SOUND, 0);
+    return true;
+}
+
+static void TextStepTypingSound(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    if (TextTypingSoundDue(memory, cpu)) {
+        SimulateJslFrame(memory, cpu, 0x80u, 0xbd34u);
+        Lufia2QueueDeferredSound(memory, cpu); /* $84:8766 */
+        SimulateRtlFrame(memory, cpu);
+    }
+}
+
+/* One glyph step; each entry runs to the next JSR, JSL or RTS. */
+Lufia2ExecutionResult Lufia2TextPrintStep(const Lufia2Memory *memory,
+                                          Lufia2CpuState *cpu, uint32_t entry) {
+    if (cpu->program_bank != 0x80u || cpu->accumulator_is_8_bit != 1u ||
+        cpu->index_is_8_bit || cpu->decimal)
+        return ExecutionHandoff(cpu, entry);
+    switch (entry) {
+    case 0x80bce4u:
+        if (TextQueueRowPending(memory, cpu))
+            return ExecutionHandoff(cpu, 0x80bcf2u);
+        /* fall through */
+    case 0x80bcf5u:
+        if (!TextGlyphInline(memory, cpu))
+            return ExecutionHandoff(cpu, 0x80bcffu);
+        /* fall through */
+    case 0x80bd02u:
+        TextStoreScriptPointer(memory, cpu);
+        return ExecutionHandoff(cpu, 0x80bd05u);
+    case 0x80bd3cu:
+        TextSetupGlyphDma(memory, cpu);
+        return ExecutionHandoff(cpu, 0x80bd6bu);
+    case 0x80bd08u:
+        return ExecutionHandoff(cpu, TextTypingSoundDue(memory, cpu) ? 0x80bd31u
+                                                                     : 0x809db0u);
+    default:
+        return ExecutionHandoff(cpu, entry);
     }
 }
 
