@@ -2248,6 +2248,45 @@ static bool TextStepPrintDelay(const Lufia2Memory *memory, Lufia2CpuState *cpu,
     return true;
 }
 
+/* $80:9CCD: save DB and P, then A8/X16 for the script loop. */
+static void TextEnginePrologue(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    PushDataBank(memory, cpu);
+    Push8(memory, cpu, PackStatus(cpu));
+    SetAccumulatorWidth(cpu, 1);
+    SetIndexWidth(cpu, 0);
+    StoreZeroAbsolute8(memory, cpu, TEXT_UNK_125D, 0);
+    StoreZeroAbsolute8(memory, cpu, TEXT_UNK_125E, 0);
+}
+
+/* $80:9D00: store the pointer and classify the next byte; returns the next PC. */
+static uint32_t TextScriptHead(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
+    Write16Absolute(memory, cpu, TEXT_SCRIPT_POINTER, cpu->y);
+    StoreZeroAbsolute8(memory, cpu, TEXT_UNK_0563, 0);
+    TransferDirectToA(cpu);
+    LoadAAbsolute8(memory, cpu, WRAM_TEXT_STATE, 0);
+    And8(cpu, 0x01u);
+    if (cpu->zero)
+        return 0x809d2eu;
+    LoadAAbsolute8(memory, cpu, 0x0000u, cpu->y); /* 9D0E */
+    Compare8(cpu, A8(cpu), 0x10u);
+    if (!cpu->carry) {
+        TransferDirectToA(cpu); /* 9D31 */
+        return 0x809d32u;
+    }
+    StoreAAbsolute8(memory, cpu, TEXT_GLYPH, 0);
+    StoreZeroAbsolute8(memory, cpu, (TEXT_GLYPH + 1u), 0);
+    Compare8(cpu, A8(cpu), 0x80u);
+    return cpu->carry ? 0x809d22u : 0x80bce4u;
+}
+
+/* $80:9D35: script opcode times two indexes the handler table. */
+static void TextOpcodeIndex(Lufia2CpuState *cpu) {
+    SetAccumulatorWidth(cpu, 0);
+    AslA16(cpu);
+    TransferAToX(cpu);
+    SetAccumulatorWidth(cpu, 1);
+}
+
 /* Select the script bank; resume a finished sub-script. */
 static void TextStepEnterScript(const Lufia2Memory *memory, Lufia2CpuState *cpu) {
     for (;;) {
@@ -2378,6 +2417,33 @@ Lufia2ExecutionResult Lufia2TextPrintStep(const Lufia2Memory *memory,
     }
 }
 
+/* Script loop steps; each entry runs to the next call, return or jump. */
+Lufia2ExecutionResult Lufia2TextEngineLoopStep(const Lufia2Memory *memory,
+                                               Lufia2CpuState *cpu, uint32_t entry) {
+    if (cpu->program_bank != 0x80u || cpu->accumulator_is_8_bit != 1u || cpu->decimal ||
+        (entry != 0x809cb8u && cpu->index_is_8_bit))
+        return ExecutionHandoff(cpu, entry);
+    switch (entry) {
+    case 0x809cb8u: {
+        Lufia2ExecutionResult result = ExecutionReturned(0u);
+        if (!TextStepPrintDelay(memory, cpu, &result))
+            return ExecutionHandoff(cpu, 0x809cc7u);
+        TextEnginePrologue(memory, cpu);
+        return ExecutionHandoff(cpu, 0x809cd9u);
+    }
+    case 0x809cd9u:
+        TextStepEnterScript(memory, cpu);
+        return ExecutionHandoff(cpu, 0x809d00u);
+    case 0x809d00u:
+        return ExecutionHandoff(cpu, TextScriptHead(memory, cpu));
+    case 0x809d35u:
+        TextOpcodeIndex(cpu);
+        return ExecutionHandoff(cpu, 0x809d3bu);
+    default:
+        return ExecutionHandoff(cpu, entry);
+    }
+}
+
 /* $80:9CB8 text step: plain characters native, the rest on LLE. */
 static Lufia2ExecutionResult TextEngineRun(
     const Lufia2Memory *memory, Lufia2CpuState *cpu,
@@ -2389,12 +2455,7 @@ static Lufia2ExecutionResult TextEngineRun(
 
     if (!TextStepPrintDelay(memory, cpu, &result))
         return result;
-    PushDataBank(memory, cpu);                                 /* 9CCD */
-    Push8(memory, cpu, PackStatus(cpu));
-    SetAccumulatorWidth(cpu, 1);
-    SetIndexWidth(cpu, 0);
-    StoreZeroAbsolute8(memory, cpu, TEXT_UNK_125D, 0);
-    StoreZeroAbsolute8(memory, cpu, TEXT_UNK_125E, 0);
+    TextEnginePrologue(memory, cpu);
     opcodes = 0;
     do {
         TextStepEnterScript(memory, cpu);
@@ -2403,43 +2464,30 @@ static Lufia2ExecutionResult TextEngineRun(
             uint16_t handler;
             uint32_t handoff = 0x809d3bu;
 
-            Write16Absolute(memory, cpu, TEXT_SCRIPT_POINTER, cpu->y); /* 9D00 */
-            StoreZeroAbsolute8(memory, cpu, TEXT_UNK_0563, 0);
-            TransferDirectToA(cpu);
-            LoadAAbsolute8(memory, cpu, WRAM_TEXT_STATE, 0);
-            And8(cpu, 0x01u);
-            if (cpu->zero) {
-                TextCloseWindow(memory, cpu, 0x9d30u); /* 9D2E */
-            } else {
-                LoadAAbsolute8(memory, cpu, 0x0000u, cpu->y); /* 9D0E */
-                Compare8(cpu, A8(cpu), 0x10u);
-                if (cpu->carry) {
-                    StoreAAbsolute8(memory, cpu, TEXT_GLYPH, 0);
-                    StoreZeroAbsolute8(memory, cpu, (TEXT_GLYPH + 1u), 0);
-                    Compare8(cpu, A8(cpu), 0x80u);
-                    if (!cpu->carry)
-                        break; /* BCE4 */
-                    if (words >= 4096u) {
-                        result = ExecutionHandoff(cpu, 0x809d22u);
-                        result.dispatches = words;
-                        return result;
-                    }
-                    ++words;
-                    Lufia2TextNextByte(memory, cpu, 0x9d24u); /* 9D22 */
-                    cpu->carry = 1;
-                    Sbc8(cpu, 0x80u);
-                    ExchangeAccumulatorBytes(cpu);
-                    LoadA8(cpu, 0x02u);
-                    TextSubScript(memory, cpu);
-                    continue;
+            const uint32_t head = TextScriptHead(memory, cpu);
+            if (head == 0x80bce4u)
+                break;
+            if (head == 0x809d22u) {
+                if (words >= 4096u) {
+                    result = ExecutionHandoff(cpu, 0x809d22u);
+                    result.dispatches = words;
+                    return result;
                 }
+                ++words;
+                Lufia2TextNextByte(memory, cpu, 0x9d24u); /* 9D22 */
+                cpu->carry = 1;
+                Sbc8(cpu, 0x80u);
+                ExchangeAccumulatorBytes(cpu);
+                LoadA8(cpu, 0x02u);
+                TextSubScript(memory, cpu);
+                continue;
             }
-            TransferDirectToA(cpu); /* 9D31 */
-            Lufia2TextNextByte(memory, cpu, 0x9d34u);
-            SetAccumulatorWidth(cpu, 0);
-            AslA16(cpu);
-            TransferAToX(cpu);
-            SetAccumulatorWidth(cpu, 1);
+            if (head == 0x809d2eu) {
+                TextCloseWindow(memory, cpu, 0x9d30u); /* 9D2E */
+                TransferDirectToA(cpu);                /* 9D31 */
+            }
+            Lufia2TextNextByte(memory, cpu, 0x9d34u); /* 9D32 */
+            TextOpcodeIndex(cpu);
             handler = Read16Bank(memory, 0x80u, (uint16_t)(0xca14u + cpu->x));
             switch (TextScriptOpcode(memory, cpu, opcodes < 4096u ? handler : 0u,
                                      &handoff, &services)) {
